@@ -1,0 +1,6 @@
+mss>=10.2
+rapidocr>=3.10
+onnxruntime-directml
+opencv-python
+requests
+numpy

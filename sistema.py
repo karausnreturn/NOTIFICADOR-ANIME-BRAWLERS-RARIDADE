@@ -1,0 +1,288 @@
+import ctypes
+from ctypes import wintypes
+import json
+import logging
+import re
+import sys
+import threading
+import time
+from collections import deque
+from difflib import SequenceMatcher
+from pathlib import Path
+
+ARTE = r""" __    __   ______   ________  ______  ________  __      __        __    __   ______   _______    ______   __    __   ______   __    __ 
+/  \  /  | /      \ /        |/      |/        |/  \    /  |      /  |  /  | /      \ /       \  /      \ /  |  /  | /      \ /  \  /  |
+$$  \ $$ |/$$$$$$  |$$$$$$$$/ $$$$$$/ $$$$$$$$/ $$  \  /$$/       $$ | /$$/ /$$$$$$  |$$$$$$$  |/$$$$$$  |$$ |  $$ |/$$$$$$  |$$  \ $$ |
+$$$  \$$ |$$ |  $$ |   $$ |     $$ |  $$ |__     $$  \/$$/        $$ |/$$/  $$ |__$$ |$$ |__$$ |$$ |__$$ |$$ |  $$ |$$ \__$$/ $$$  \$$ |
+$$$$  $$ |$$ |  $$ |   $$ |     $$ |  $$    |     $$  $$/         $$  $$<   $$    $$ |$$    $$< $$    $$ |$$ |  $$ |$$      \ $$$$  $$ |
+$$ $$ $$ |$$ |  $$ |   $$ |     $$ |  $$$$$/       $$$$/          $$$$$  \  $$$$$$$$ |$$$$$$$  |$$$$$$$$ |$$ |  $$ | $$$$$$  |$$ $$ $$ |
+$$ |$$$$ |$$ \__$$ |   $$ |    _$$ |_ $$ |          $$ |          $$ |$$  \ $$ |  $$ |$$ |  $$ |$$ |  $$ |$$ \__$$ |/  \__$$ |$$ |$$$$ |
+$$ | $$$ |$$    $$/    $$ |   / $$   |$$ |          $$ |          $$ | $$  |$$ |  $$ |$$ |  $$ |$$ |  $$ |$$    $$/ $$    $$/ $$ | $$$ |
+$$/   $$/  $$$$$$/     $$/    $$$$$$/ $$/           $$/           $$/   $$/ $$/   $$/ $$/   $$/ $$/   $$/  $$$$$$/   $$$$$$/  $$/   $$/ """
+
+RESET, NEG, CINZA, VERMELHO, VERDE, AMARELO, CIANO = (f"\x1b[{c}m" for c in (0, 1, 90, 91, 92, 93, 96))
+
+
+def cabecalho():
+    if sys.platform == "win32":
+        k = ctypes.windll.kernel32
+        saida = k.GetStdHandle(-11)
+        k.SetConsoleTitleW("Monitor - sistema.py")
+        k.SetConsoleMode(saida, 7)
+        largura = max(map(len, ARTE.splitlines())) + 2
+        k.SetConsoleScreenBufferSize(saida, wintypes._COORD(largura, 3000))
+        janela = wintypes.SMALL_RECT(0, 0, largura - 1, 34)
+        k.SetConsoleWindowInfo(saida, True, ctypes.byref(janela))
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    print("\x1b[2J\x1b[H", end="")
+    for cor, linha in zip((94, 94, 94, 94, 94, 34, 34, 35, 35), ARTE.splitlines()):
+        print(re.sub(r"\$+", lambda m: f"\x1b[{cor}m{m[0]}\x1b[97m", "\x1b[97m" + linha))
+    print(RESET)
+
+
+def painel(itens):
+    print(CINZA + "─" * 70)
+    for nome, valor in itens:
+        print(f" {CINZA}{nome:<12}{RESET}{valor}")
+    print(CINZA + "─" * 70 + RESET)
+
+
+def log(simbolo, cor, texto):
+    print(f"\r\x1b[2K {CINZA}{time.strftime('%H:%M:%S')}{RESET}  {cor}{simbolo} {texto}{RESET}")
+
+
+def status(cor, texto):
+    print(f"\r\x1b[2K {cor}● {texto}{RESET}", end="", flush=True)
+
+
+cabecalho()
+if "--banner" in sys.argv:
+    sys.exit()
+
+import cv2
+import mss
+import numpy as np
+import onnxruntime
+import requests
+from rapidocr import RapidOCR
+
+
+CONGELADO = getattr(sys, "frozen", False)
+PASTA = Path(sys.executable if CONGELADO else __file__).resolve().parent
+ARQUIVO_CONFIG = PASTA / "config.json"
+
+def sair(mensagem):
+    log("✖", VERMELHO, mensagem)
+    input("Pressione Enter para sair...")
+    sys.exit(1)
+
+
+def carregar_config():
+    if not ARQUIVO_CONFIG.exists():
+        sair(f"Arquivo não encontrado: {ARQUIVO_CONFIG}")
+
+    try:
+        config = json.loads(ARQUIVO_CONFIG.read_text(encoding="utf-8-sig"))
+        webhook = config["webhook_url"].strip()
+        avisar = config["avisar"]
+
+        for nome, valor in avisar.items():
+            if nome not in VARIACOES or not isinstance(valor, bool):
+                sair(f"Opção inválida no config.json: {nome}. Confira o nome e use true ou false.")
+    except json.JSONDecodeError as erro:
+        sair(f"Erro no config.json (linha {erro.lineno}). Use true/false em minúsculo e confira vírgulas e aspas.")
+    except (KeyError, TypeError, AttributeError):
+        sair("O config.json precisa ter os campos 'webhook_url' e 'avisar'.")
+
+    if not webhook.startswith("https://"):
+        sair("Coloque sua webhook no campo 'webhook_url' do config.json.")
+
+    return webhook, avisar
+
+
+VARIACOES = {
+    "Common": ["common"],
+    "Rare": ["rare"],
+    "Epic": ["epic"],
+    "Legendary": ["legendary", "lendary"],
+    "Mythical": ["mythical", "mythic"],
+    "Secret": ["secret"],
+}
+
+WEBHOOK_URL, AVISAR = carregar_config()
+
+MARCAR_EVERYONE = True
+ENVIAR_PRINT = True
+INTERVALO = 0
+LARGURA_LEITURA = 960
+ESPERA_MINIMA = 3
+MONITOR = 1
+
+AREA = (0.15, 0.15, 0.85, 0.90)
+USAR_PLACA_DE_VIDEO = True
+
+JANELAS_IGNORADAS = [
+    "discord",
+    "cmd.exe",
+    "prompt de comando",
+    "powershell",
+    "config.json",
+    Path(__file__).name.lower(),
+]
+
+if CONGELADO:
+    JANELAS_IGNORADAS.append(Path(sys.executable).name.lower())
+
+
+def janela_da_frente():
+    if sys.platform != "win32":
+        return ""
+    user32 = ctypes.windll.user32
+    titulo = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(user32.GetForegroundWindow(), titulo, 256)
+    return titulo.value.lower()
+
+
+def combina(alvo, palavra):
+    return alvo in palavra or (
+        len(alvo) >= 6 and SequenceMatcher(None, alvo, palavra).ratio() >= 0.82
+    )
+
+
+def contar(textos):
+    palavras = re.findall(r"[a-z0-9]+", " ".join(textos).lower())
+    return {
+        raridade: sum(any(combina(a, p) for a in VARIACOES[raridade]) for p in palavras)
+        for raridade, ativa in AVISAR.items() if ativa
+    }
+
+
+def enviar(texto, imagem=None, everyone=True):
+    payload = {
+        "content": ("@everyone " if everyone else "") + texto,
+        "allowed_mentions": {"parse": ["everyone"] if everyone else []},
+    }
+    arquivos = None
+    if imagem is not None:
+        jpg = cv2.imencode(".jpg", imagem, [cv2.IMWRITE_JPEG_QUALITY, 80])[1].tobytes()
+        arquivos = {"files[0]": ("print.jpg", jpg, "image/jpeg")}
+
+    for _ in range(3):
+        try:
+            r = requests.post(
+                WEBHOOK_URL,
+                data={"payload_json": json.dumps(payload)},
+                files=arquivos,
+                timeout=15
+            )
+        except requests.RequestException as erro:
+            log("!", AMARELO, f"Falha ao enviar: {type(erro).__name__}")
+            time.sleep(2)
+            continue
+
+        if r.status_code == 429:
+            time.sleep(r.json().get("retry_after", 2))
+            continue
+
+        if r.ok:
+            return True
+
+        log("✖", VERMELHO, f"Discord recusou: {r.status_code} {r.text}")
+        return False
+
+    return False
+
+
+def main():
+    if "--teste" in sys.argv:
+        ok = enviar("✅ Teste do monitor funcionando!", everyone=False)
+        print("Enviado!" if ok else "Não foi enviado.")
+        return
+
+    ocr = RapidOCR(params={
+        "Det.limit_type": "max",
+        "Det.limit_side_len": 2000,
+        "EngineConfig.onnxruntime.use_dml": USAR_PLACA_DE_VIDEO,
+    })
+
+    logging.getLogger("RapidOCR").setLevel(logging.ERROR)
+
+    historico = {r: deque(maxlen=3) for r, ativa in AVISAR.items() if ativa}
+    ultimo = {}
+    ultimo_status = 0
+
+    gpu = USAR_PLACA_DE_VIDEO and "DmlExecutionProvider" in onnxruntime.get_available_providers()
+
+    painel([
+        ("Motor", "Placa de vídeo" if gpu else "Processador"),
+        ("Alertas", f"{len(historico)} raridade(s) ativa(s)"),
+        ("Autor", "karausnreturn · https://github.com/karausnreturn"),
+        ("Discord", "https://discord.gg/B3MNnEGJpH"),
+    ])
+    log("✔", VERDE, "Monitor ligado! Pode ir para o jogo. (Ctrl+C para parar)")
+
+    with mss.MSS() as sct:
+        tela = sct.monitors[MONITOR]
+        esquerda, topo, direita, baixo = AREA
+
+        regiao = {
+            "left": tela["left"] + int(tela["width"] * esquerda),
+            "top": tela["top"] + int(tela["height"] * topo),
+            "width": int(tela["width"] * (direita - esquerda)),
+            "height": int(tela["height"] * (baixo - topo)),
+        }
+
+        escala = min(1.0, LARGURA_LEITURA / tela["width"])
+
+        while True:
+            titulo = janela_da_frente()
+
+            if any(nome in titulo for nome in JANELAS_IGNORADAS):
+                status(AMARELO, "Pausado: volte para o jogo")
+                time.sleep(0.2)
+                continue
+
+            inicio = time.time()
+
+            img = np.array(sct.grab(regiao))[:, :, :3].copy()
+            menor = cv2.resize(
+                img,
+                None,
+                fx=escala,
+                fy=escala,
+                interpolation=cv2.INTER_AREA
+            )
+
+            textos = ocr(menor, use_cls=False).txts or []
+
+            for raridade, quantidade in contar(textos).items():
+                antes = max(historico[raridade], default=0)
+                historico[raridade].append(quantidade)
+
+                if quantidade > antes and time.time() - ultimo.get(raridade, 0) >= ESPERA_MINIMA:
+                    ultimo[raridade] = time.time()
+
+                    log("★", CIANO, "Detectado! Enviando aviso...")
+
+                    threading.Thread(
+                        target=enviar,
+                        args=(
+                            f"🌟 Apareceu **{raridade.upper()}** na tela!",
+                            img if ENVIAR_PRINT else None,
+                            MARCAR_EVERYONE
+                        ),
+                        daemon=True,
+                    ).start()
+
+            if time.time() - ultimo_status >= 1:
+                ultimo_status = time.time()
+                status(VERDE, f"Monitorando ({ultimo_status - inicio:.2f}s por leitura)")
+
+            time.sleep(INTERVALO)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nMonitor encerrado.")

@@ -1,0 +1,11 @@
+{
+  "webhook_url": "SUA WEBHOOK AQUI",
+  "avisar": {
+    "Common": false,
+    "Rare": false,
+    "Epic": false,
+    "Legendary": true,
+    "Mythical": false,
+    "Secret": true
+  }
+}
