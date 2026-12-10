@@ -106,7 +106,7 @@ VARIACOES = {
     "Epic": ["epic"],
     "Legendary": ["legendary", "lendary"],
     "Mythical": ["mythical", "mythic"],
-    "Secret": ["secret"],
+    "Secret": ["secret", "segredo", "secreto"],
 }
 
 WEBHOOK_URL, AVISAR = carregar_config()
@@ -120,6 +120,11 @@ MONITOR = 1
 
 AREA = (0.15, 0.15, 0.85, 0.90)
 USAR_PLACA_DE_VIDEO = True
+
+REALCE_ESCURO = (20, 50, 110)   # do preto mais escuro (vanta black) até cinza escuro/médio
+RAZAO_PRETO_MIN = 0.000001      # permite realçar textos pretos que ocupam poucos pixels
+ESPERA_REALCE = 0.5             # intervalo mínimo entre ciclos de realce
+CONFIANCA_REALCE = 0.5
 
 JANELAS_IGNORADAS = [
     "discord",
@@ -149,12 +154,33 @@ def combina(alvo, palavra):
     )
 
 
+def normalizar(texto):
+    return re.sub(r"\?(?:\s*\?)+", lambda m: "?" * m[0].count("?"), texto.lower())
+
+
 def contar(textos):
-    palavras = re.findall(r"[a-z0-9]+", " ".join(textos).lower())
+    palavras = re.findall(r"[a-z0-9]+|\?+", " ".join(normalizar(x) for x in textos))
     return {
         raridade: sum(any(combina(a, p) for a in VARIACOES[raridade]) for p in palavras)
         for raridade, ativa in AVISAR.items() if ativa
     }
+
+
+def ler(ocr, imagem, confianca=0.0):
+    r = ocr(imagem, use_cls=False)
+    textos = r.txts or []
+    notas = r.scores or [1.0] * len(textos)
+    return [x for x, n in zip(textos, notas) if n >= confianca]
+
+
+def realcar(img):
+    # Gerador: níveis do mais escuro ao mais claro; cada um só é calculado se o anterior falhou
+    escuro = img.max(axis=2)
+    for limite in REALCE_ESCURO:
+        if cv2.countNonZero((escuro < limite).view(np.uint8)) < escuro.size * RAZAO_PRETO_MIN:
+            continue
+        canal = cv2.convertScaleAbs(escuro, alpha=255 / limite)
+        yield cv2.merge((canal, canal, canal))
 
 
 def enviar(texto, imagem=None, everyone=True):
@@ -210,6 +236,7 @@ def main():
     historico = {r: deque(maxlen=3) for r, ativa in AVISAR.items() if ativa}
     ultimo = {}
     ultimo_status = 0
+    ultimo_realce = 0
 
     gpu = USAR_PLACA_DE_VIDEO and "DmlExecutionProvider" in onnxruntime.get_available_providers()
 
@@ -253,9 +280,16 @@ def main():
                 interpolation=cv2.INTER_AREA
             )
 
-            textos = ocr(menor, use_cls=False).txts or []
+            contagem = contar(ler(ocr, menor))
 
-            for raridade, quantidade in contar(textos).items():
+            if "Secret" in contagem and not contagem["Secret"] and inicio - ultimo_realce >= ESPERA_REALCE:
+                ultimo_realce = inicio
+                for extra in realcar(img):
+                    contagem["Secret"] = contar(ler(ocr, extra, CONFIANCA_REALCE))["Secret"]
+                    if contagem["Secret"]:
+                        break
+
+            for raridade, quantidade in contagem.items():
                 antes = max(historico[raridade], default=0)
                 historico[raridade].append(quantidade)
 
