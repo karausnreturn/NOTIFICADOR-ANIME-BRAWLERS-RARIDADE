@@ -126,6 +126,9 @@ RAZAO_PRETO_MIN = 0.000001      # permite realçar textos pretos que ocupam pouc
 ESPERA_REALCE = 0.5             # intervalo mínimo entre ciclos de realce
 CONFIANCA_REALCE = 0.5
 
+ESPERA_SECRET = 1               # intervalo mínimo entre dois avisos de Secret
+ALCANCE_NOME = 2.5              # procura o nome do item até N alturas acima/abaixo da palavra Secret
+
 JANELAS_IGNORADAS = [
     "discord",
     "cmd.exe",
@@ -158,19 +161,83 @@ def normalizar(texto):
     return re.sub(r"\?(?:\s*\?)+", lambda m: "?" * m[0].count("?"), texto.lower())
 
 
+def contar_secret(textos):
+    # Só vale o nome inteiro: "secure", "ecret", "decreto", "secretária" etc. não contam
+    total = 0
+    for texto in textos:
+        separado = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", texto)  # "SecretPet" -> "Secret Pet"
+        total += max(
+            sum(p in VARIACOES["Secret"] for p in re.findall(r"[a-zà-ÿ]+", t.lower()))
+            for t in (texto, separado)
+        )
+    return total
+
+
 def contar(textos):
     palavras = re.findall(r"[a-z0-9]+|\?+", " ".join(normalizar(x) for x in textos))
     return {
-        raridade: sum(any(combina(a, p) for a in VARIACOES[raridade]) for p in palavras)
+        raridade: contar_secret(textos) if raridade == "Secret"
+        else sum(any(combina(a, p) for a in VARIACOES[raridade]) for p in palavras)
         for raridade, ativa in AVISAR.items() if ativa
     }
+
+
+def textos_do_secret(itens):
+    # Textos escritos junto de cada "Secret" (nome do item); números são ignorados
+    caixas = [(t, c[:, 0].min(), c[:, 1].min(), c[:, 0].max(), c[:, 1].max()) for t, c in itens]
+
+    def letras(t):
+        return "".join(p for p in re.findall(r"[a-zà-ÿ]+", t.lower()) if p not in VARIACOES["Secret"])
+
+    achados = set()
+    for texto, x0, y0, x1, y1 in caixas:
+        if not contar_secret([texto]):
+            continue
+        if len(letras(texto)) > 20:  # frase inteira (chat/anúncio): ela mesma identifica
+            achados.add(letras(texto))
+            continue
+        alcance = (y1 - y0) * ALCANCE_NOME
+        for outro, a0, b0, a1, b1 in caixas:
+            if a0 < x1 and a1 > x0 and b0 < y1 + alcance and b1 > y0 - alcance:
+                achados.add(letras(outro))
+    return {t for t in achados if len(t) >= 4}
+
+
+def tem_parecido(texto, outros):
+    # tolera pequenos erros de leitura e o nome lido em pedaços
+    return any(texto in o or SequenceMatcher(None, texto, o).ratio() >= 0.75 for o in outros)
+
+
+class NomesDoSecret:
+    """Lembra os textos junto de "Secret" para perceber quando passou a ser outro item."""
+
+    def __init__(self):
+        self.conhecidos = {}  # texto -> leituras seguidas sem aparecer
+        self.novos = set()
+        self.atuais = set()
+
+    def mudou(self, textos):
+        for nome in list(self.conhecidos):
+            self.conhecidos[nome] = 0 if tem_parecido(nome, textos) else self.conhecidos[nome] + 1
+            if self.conhecidos[nome] >= 3:
+                del self.conhecidos[nome]
+        novos = {t for t in textos if not tem_parecido(t, self.conhecidos)}
+        # só vale na 2ª leitura seguida, para um erro do OCR não gerar aviso
+        confirmado = any(tem_parecido(t, self.novos) for t in novos)
+        self.novos, self.atuais = novos, textos
+        return confirmado
+
+    def avisado(self):
+        self.conhecidos.update(dict.fromkeys(self.atuais, 0))
+        self.novos = set()
 
 
 def ler(ocr, imagem, confianca=0.0):
     r = ocr(imagem, use_cls=False)
     textos = r.txts or []
     notas = r.scores or [1.0] * len(textos)
-    return [x for x, n in zip(textos, notas) if n >= confianca]
+    caixas = r.boxes if r.boxes is not None else []
+    return [(x, c) for x, n, c in zip(textos, notas, caixas) if n >= confianca]
 
 
 def realcar(img):
@@ -237,6 +304,8 @@ def main():
     ultimo = {}
     ultimo_status = 0
     ultimo_realce = 0
+    secret_escuro = False
+    nomes = NomesDoSecret()
 
     gpu = USAR_PLACA_DE_VIDEO and "DmlExecutionProvider" in onnxruntime.get_available_providers()
 
@@ -280,21 +349,43 @@ def main():
                 interpolation=cv2.INTER_AREA
             )
 
-            contagem = contar(ler(ocr, menor))
+            itens = ler(ocr, menor)
+            contagem = contar([t for t, _ in itens])
+            itens_secret = itens
 
-            if "Secret" in contagem and not contagem["Secret"] and inicio - ultimo_realce >= ESPERA_REALCE:
-                ultimo_realce = inicio
-                for extra in realcar(img):
-                    contagem["Secret"] = contar(ler(ocr, extra, CONFIANCA_REALCE))["Secret"]
-                    if contagem["Secret"]:
-                        break
+            if "Secret" in contagem:
+                if contagem["Secret"]:
+                    secret_escuro = False
+                elif inicio - ultimo_realce >= ESPERA_REALCE:
+                    ultimo_realce = inicio
+                    for extra in realcar(img):
+                        lidos = ler(ocr, extra, CONFIANCA_REALCE)
+                        contagem["Secret"] = contar([t for t, _ in lidos])["Secret"]
+                        if contagem["Secret"]:
+                            secret_escuro = True
+                            # o nome do item pode ser claro e só aparecer na leitura normal
+                            itens_secret = lidos + [(t, c / escala) for t, c in itens]
+                            break
+                elif secret_escuro:
+                    # texto escuro só aparece no realce: leitura sem realce não significa que sumiu
+                    del contagem["Secret"]
 
             for raridade, quantidade in contagem.items():
                 antes = max(historico[raridade], default=0)
                 historico[raridade].append(quantidade)
 
-                if quantidade > antes and time.time() - ultimo.get(raridade, 0) >= ESPERA_MINIMA:
+                novo = quantidade > antes
+                espera = ESPERA_MINIMA
+
+                if raridade == "Secret":
+                    espera = ESPERA_SECRET
+                    trocou = nomes.mudou(textos_do_secret(itens_secret))
+                    novo = novo or trocou
+
+                if novo and time.time() - ultimo.get(raridade, 0) >= espera:
                     ultimo[raridade] = time.time()
+                    if raridade == "Secret":
+                        nomes.avisado()
 
                     log("★", CIANO, "Detectado! Enviando aviso...")
 
